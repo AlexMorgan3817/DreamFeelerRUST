@@ -1,4 +1,5 @@
 use std::fs;
+use std::time::Duration;
 use std::{net::SocketAddr, path::PathBuf, time::UNIX_EPOCH};
 use std::sync::{Arc, LazyLock};
 use std::process::Stdio;
@@ -13,12 +14,20 @@ use axum::extract::Extension;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::{Html,IntoResponse};
 use axum::routing::{any,get};
+use tokio::time::timeout;
 use tower_http::services::ServeDir;
 use minijinja::{Environment, context};
 
 use serde_json::{Value, json};
 
 use md5;
+
+static DATA_DIR: &str = "compile_data/";
+static DATA_DIR_BUFFER: LazyLock<PathBuf> = LazyLock::new(|| PathBuf::from(DATA_DIR));
+// TODO: Timeout autotest, turn off sleep forbid and test sleep code.
+static FORBIDEN_KEYWORDS: [&str; 5] = ["sleep", "shell", "call", "world", "#"];
+static WORLD_NEW:LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/world/New\(\)").unwrap());
+static DREAM_DAEMON_TIMEOUT: u64 = 250;
 
 async fn index(Extension(env): Extension<Arc<Environment<'_>>>) -> Html<String> {
 	let tmpl = env.get_template("le_compiler.html").unwrap();
@@ -65,10 +74,7 @@ async fn send(socket: &mut WebSocket, message: &str) {
 async fn send_json(socket: &mut WebSocket, message: Value) {
 	send(socket, message.to_string().as_str()).await;
 }
-static DATA_DIR: &str = "compile_data/";
-static DATA_DIR_BUFFER: LazyLock<PathBuf> = LazyLock::new(|| PathBuf::from(DATA_DIR));
-static FORBIDEN_KEYWORDS: [&str; 5] = ["sleep", "shell", "call", "world", "#"];
-static WORLD_NEW:LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/world/New\(\)").unwrap());
+
 async fn compile_code(ws: &mut WebSocket, code: &str) {
 	for keyword in FORBIDEN_KEYWORDS {
 		if code.contains(keyword)
@@ -117,9 +123,12 @@ async fn compile_code(ws: &mut WebSocket, code: &str) {
 		dm = "DreamMaker";
 		dd = "DreamDaemon";
 	}
-	run_cmd_and_out(ws, Command::new(&dm).arg(format!("{}", &dme_path.display()))).await;
+	run_cmd_and_out(ws, &mut create_piped_process(Command::new(&dm).arg(format!("{}", &dme_path.display())))).await;
 	send_json(ws, json!({"logdata": "Running DreamDaemon...\n---\n"})).await;
-	run_cmd_and_out(ws, Command::new(&dd).arg(format!("{}", &dmb_path.display()))).await;
+	timeout_process_run_and_out(ws,
+		&mut create_piped_process(Command::new(&dd).arg(format!("{}", &dmb_path.display()))),
+		DREAM_DAEMON_TIMEOUT
+	).await;
 	send_json(ws, json!({"logdata": "---", "unlock": true})).await;
 	match fs::remove_dir_all(&dir_path) {
 		Ok(_) => {}
@@ -128,56 +137,61 @@ async fn compile_code(ws: &mut WebSocket, code: &str) {
 		}
 	}
 }
+fn create_piped_process(cmd: &mut Command) -> Child {
+	match cmd
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
+	{
+		Ok(cmp) => cmp,
+		Err(e) => {panic!("Failed to spawn dm process: {e}")}
+	}
+}
 
-async fn run_cmd_and_out(ws:&mut WebSocket, cmd: &mut Command) {
-	let mut process:Child =
-		match cmd
-			.stdout(Stdio::piped())
-			.stderr(Stdio::piped())
-		.spawn(){
-			Ok(cmp) => cmp,
-			Err(e) => {panic!("Failed to spawn dm process: {e}")}
-		};
+async fn run_cmd_and_out(ws:&mut WebSocket, process: &mut Child) {
 	println!("$$$");
 	let stdout = process.stdout.take().unwrap();
 	let stderr = process.stderr.take().unwrap();
 
 	let mut out_lines = BufReader::new(stdout).lines();
-    let mut err_lines = BufReader::new(stderr).lines();
+	let mut err_lines = BufReader::new(stderr).lines();
 	loop {
-		let line:String;
 		select! {
-			l = out_lines.next_line() => {
-				match l {
-					Ok(Some(l)) => {
-						line = l;
-					}
-					Err(e) => {
-						panic!("Failed to read stdout: {e}");
-					}
-					_ => {
-						break;
-					}
-				}
-			}
-			l = err_lines.next_line() => {
-				match l{
-					Ok(Some(l)) => {
-						line = l;
-					}
-					Err(e) => {
-						panic!("Failed to read stderr: {e}");
-					}
-					_ => {
-						break;
-					}
-				}
-			}
+			l = out_lines.next_line() => { if !handle_logline(l, ws, "out").await { break; } }
+			l = err_lines.next_line() => { if !handle_logline(l, ws, "err").await { break; } }
 		}
-		send_json(ws, json!({"logdata": format!("{line}\n")})).await;
+	}
+
+}
+async fn timeout_process_run_and_out(ws: &mut WebSocket, cmd: &mut Child, timeout_time: u64) {
+	let result = timeout(Duration::from_millis(timeout_time), async {
+		run_cmd_and_out(ws, cmd).await;
+	});
+	match result.await {
+		Ok(_) => {}
+		Err(_) => {
+			cmd.kill().await.expect("ERR: FAILED TO KILL DD PROCESS.");
+			send_json(ws, json!({"logdata": "Process killed by timeout\n"})).await;
+		}
 	}
 }
 
+async fn handle_logline(
+    res: Result<Option<String>, std::io::Error>,
+    ws: &mut WebSocket,
+    prefix: &str,
+) -> bool {
+    match res {
+        Ok(Some(l)) => {
+            send_json(ws, json!({"logdata": format!("{l}\n")})).await;
+            true
+        }
+        Ok(None) => false, // поток закончился
+        Err(e) => {
+            panic!("Failed to read {prefix}: {e}");
+        }
+    }
+}
 
 #[tokio::main]
 async fn main()
